@@ -176,7 +176,7 @@ exports.generateCertificate = async (req, res) => {
       } else if (typePayments.some(p => p.status === 'paid')) {
         paymentSummary[type].status = 'paid';
       }
-    });
+    }); 
 
     // Determinar si está a paz y salvo
     const isPazYSalvo = totalDeuda === 0;
