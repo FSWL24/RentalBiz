@@ -194,6 +194,9 @@ export const paymentSchedulerService = {
   // Schedule utility payments
   scheduleUtility: (data) => api.post('/payments/schedule/utility', data),
   
+  // Reschedule utility payments (delete existing and create new with correct dates)
+  rescheduleUtility: (data) => api.post('/payments/schedule/reschedule', data),
+  
   // Get scheduling status for a contract
   getScheduleStatus: (contractId, year) => api.get(`/payments/schedule/status/${contractId}`, { params: { year } }),
   

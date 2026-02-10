@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
-import { contractService, paymentSchedulerService } from '../../services/api'
+import { contractService, paymentSchedulerService, paymentService } from '../../services/api'
 import { useAuth } from '../../context/AuthContext'
 
 const PaymentScheduler = () => {
@@ -25,11 +25,14 @@ const PaymentScheduler = () => {
   // Utility scheduling state
   const [utilityType, setUtilityType] = useState('electricity')
   const [utilityYear, setUtilityYear] = useState(new Date().getFullYear())
-  console.log('utilityYear initialized:', utilityYear, 'current year:', new Date().getFullYear())
   const [utilityPaymentDay, setUtilityPaymentDay] = useState(1)
   const [utilityAmount, setUtilityAmount] = useState('')
-  const [utilityPreview, setUtilityPreview] = useState(null)
-  const [utilityLoading, setUtilityLoading] = useState(false)
+  
+  // Reschedule modal state
+  const [rescheduleLoading, setRescheduleLoading] = useState(false)
+  
+  // Filter state for schedule status table
+  const [statusFilter, setStatusFilter] = useState('all') // all, rent, electricity, water, gas
   
   // General state
   const [error, setError] = useState(null)
@@ -79,8 +82,7 @@ const PaymentScheduler = () => {
 
   const handleContractSelect = (contract) => {
     setSelectedContract(contract)
-    setRentPreview(null)
-    setUtilityPreview(null)
+    setUtilityAmount('')
     setSuccess(null)
     setError(null)
   }
@@ -102,7 +104,7 @@ const PaymentScheduler = () => {
       setError(null)
     } catch (error) {
       console.error('Error previewing rent schedule:', error)
-      setError(error.response?.data?.message || 'Error al previsualizar programación')
+      setError(error.response?.data?.message || 'Error al previsualizar programacion')
     }
   }
 
@@ -128,78 +130,70 @@ const PaymentScheduler = () => {
     }
   }
 
-  const previewUtilitySchedule = async () => {
-    if (!selectedContract) {
-      console.log('No contract selected')
-      return
-    }
-    if (!utilityAmount) {
-      console.log('No utility amount entered:', utilityAmount)
-      setError('Por favor ingresa un monto para el servicio')
-      return
+  const rescheduleUtilityPayments = async () => {
+    if (!selectedContract) return
+    
+    // Get existing amount if not provided
+    let amount = parseFloat(utilityAmount)
+    if (!utilityAmount || isNaN(amount)) {
+      // Try to get amount from existing payments
+      const existingPayments = scheduleStatus?.types[utilityType]?.payments || []
+      if (existingPayments.length > 0 && existingPayments[0].amount) {
+        amount = parseFloat(existingPayments[0].amount)
+      } else {
+        setError('Por favor ingresa un monto para el servicio')
+        return
+      }
     }
     
-    const amount = parseFloat(utilityAmount)
-    if (isNaN(amount) || amount <= 0) {
-      console.log('Invalid amount:', utilityAmount)
-      setError('Por favor ingresa un monto válido mayor a 0')
+    const existingCount = scheduleStatus?.types[utilityType]?.existing || 0
+    const confirmMessage = existingCount > 0 
+      ? `Estas seguro de reprogramar todos los pagos de ${utilityType} para ${utilityYear}? Los pagos que esten marcados como "pagados" se preservaran. Los demas se eliminaran y crearan nuevos con las fechas correctas de mes vencido.`
+      : `Estas seguro de programar todos los pagos de ${utilityType} para ${utilityYear}? Se crearan 12 pagos con las fechas correctas de mes vencido.`
+    if (!window.confirm(confirmMessage)) {
       return
     }
-    
-    console.log('Preview utility schedule:', {
-      contract_id: selectedContract.id,
-      type: utilityType,
-      year: utilityYear,
-      payment_day: utilityPaymentDay,
-      amount: amount
-    })
     
     try {
-      const response = await paymentSchedulerService.preview({
-        contract_id: selectedContract.id,
-        type: utilityType,
-        year: utilityYear,
-        payment_day: utilityPaymentDay,
-        amount: amount
-      })
-      console.log('Utility preview response dates:', response.data.data.payments_to_create.map(p => p.due_date))
-      console.log('Utility preview response:', response.data.data)
-      setUtilityPreview(response.data.data)
-      setError(null)
-    } catch (error) {
-      console.error('Error previewing utility schedule:', error)
-      console.error('Error response:', error.response?.data)
-      setError(error.response?.data?.message || error.response?.data?.error || 'Error al previsualizar programación')
-    }
-  }
-
-  const scheduleUtilityPayments = async () => {
-    if (!selectedContract || !utilityAmount) return
-    
-    try {
-      setUtilityLoading(true)
-      const response = await paymentSchedulerService.scheduleUtility({
+      setRescheduleLoading(true)
+      const response = await paymentSchedulerService.rescheduleUtility({
         contract_id: selectedContract.id,
         utility_type: utilityType,
         year: utilityYear,
         payment_day: utilityPaymentDay,
-        amount: parseFloat(utilityAmount)
+        amount: amount
       })
-      setSuccess(`Pagos de ${utilityType} programados: ${response.data.data.scheduled} creados, ${response.data.data.skipped} omitidos`)
-      setUtilityPreview(null)
+      const copies = response.data.data.copies || 0
+      setSuccess(`Pagos de ${utilityType} reprogramados: ${copies} copias de respaldo, ${response.data.data.deleted} eliminados, ${response.data.data.created} nuevos`)
       fetchScheduleStatus()
       setError(null)
     } catch (error) {
-      console.error('Error scheduling utility payments:', error)
-      setError(error.response?.data?.message || 'Error al programar pagos de servicios')
+      console.error('Error rescheduling utility payments:', error)
+      setError(error.response?.data?.message || 'Error al reprogramar pagos de servicios')
     } finally {
-      setUtilityLoading(false)
+      setRescheduleLoading(false)
+    }
+  }
+
+  // Inline update payment amount
+  const updatePaymentAmount = async (paymentId, newAmount) => {
+    try {
+      await paymentService.update(paymentId, { amount: newAmount })
+      fetchScheduleStatus()
+      setSuccess('Monto actualizado correctamente')
+    } catch (error) {
+      console.error('Error updating payment amount:', error)
+      setError('Error al actualizar el monto')
     }
   }
 
   const formatDate = (dateStr) => {
     if (!dateStr) return '-'
-    return new Date(dateStr).toLocaleDateString('es-MX', { month: 'short', day: 'numeric', year: 'numeric' })
+    // Fix timezone issue by appending time to force local timezone parsing
+    const dateStrFixed = dateStr.includes('T') ? dateStr : `${dateStr}T12:00:00`
+    const date = new Date(dateStrFixed)
+    if (isNaN(date.getTime())) return 'Invalid Date'
+    return date.toLocaleDateString('es-MX', { month: 'short', day: 'numeric', year: 'numeric' })
   }
 
   const formatCurrency = (amount) => {
@@ -208,18 +202,29 @@ const PaymentScheduler = () => {
 
   const getMonthName = (dueDate) => {
     // Handle both "YYYY-MM-DD" and "YYYY-MM" formats
-    console.log('getMonthName input:', dueDate, 'Type:', typeof dueDate)
     
     // Fix timezone issue: append time to force local timezone parsing
     const dateStr = dueDate.includes('T') ? dueDate : `${dueDate}T12:00:00`
     const date = new Date(dateStr)
     
-    console.log('Parsed date:', date, 'Year:', date.getFullYear(), 'Month:', date.getMonth(), 'Local date parts:', date.getDate(), date.getMonth() + 1, date.getFullYear())
-    
     // Get month name using local date parts
     const monthName = date.toLocaleDateString('es-MX', { month: 'long', year: 'numeric' })
-    console.log('Month name result:', monthName)
     return monthName
+  }
+
+  // Get service period for display
+  const getServicePeriod = (dueDate, paymentType) => {
+    const dateStr = dueDate.includes('T') ? dueDate : `${dueDate}T12:00:00`
+    const date = new Date(dateStr)
+    
+    if (paymentType === 'rent') {
+      // Rent: period is the SAME month as due_date
+      // due_date 2026-01-05 → Rent for January 2026
+      return date.toLocaleDateString('es-MX', { month: 'long', year: 'numeric' })
+    }
+    // Services (mes vencido): period is the SAME month as due date
+    // due_date 2026-01-05 → Service period January 2026
+    return date.toLocaleDateString('es-MX', { month: 'long', year: 'numeric' })
   }
 
   const getMissingMonthsDisplay = (missingMonths) => {
@@ -243,8 +248,8 @@ const PaymentScheduler = () => {
     <div className="space-y-6 animate-fade-in">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900">Programación de Pagos</h1>
-          <p className="text-gray-500">Programa pagos automáticos de renta y servicios públicos</p>
+          <h1 className="text-2xl font-bold text-gray-900">Programacion de Pagos</h1>
+          <p className="text-gray-500">Programa pagos automaticos de renta y servicios publicos</p>
         </div>
         <Link to="/payments" className="btn btn-secondary">
           Ver Todos los Pagos
@@ -311,41 +316,119 @@ const PaymentScheduler = () => {
             </div>
           ) : scheduleStatus && (
             <div className="card">
-              <h2 className="text-lg font-semibold text-gray-900 mb-4">Estado de Programación - {scheduleStatus.year}</h2>
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                {Object.entries(scheduleStatus.types).map(([type, data]) => (
-                  <div key={type} className="p-4 bg-gray-50 rounded-lg">
-                    <div className="font-medium text-gray-900 capitalize">{type}</div>
-                    <div className="mt-2 text-sm">
-                      <div className="flex justify-between">
-                        <span className="text-gray-500">Programados:</span>
-                        <span className="font-medium">{data.existing}/{data.expected}</span>
-                      </div>
-                      <div className="flex justify-between mt-1">
-                        <span className="text-gray-500">Faltantes:</span>
-                        <span className="font-medium text-orange-600">{data.missing}</span>
-                      </div>
-                      {data.missingMonths.length > 0 && (
-                        <div className="mt-2 text-xs text-gray-500">
-                          {getMissingMonthsDisplay(data.missingMonths)}
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-4">
+                  <h2 className="text-lg font-semibold text-gray-900">Estado de Programacion - {scheduleStatus.year}</h2>
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="px-3 py-1 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                  >
+                    <option value="all">Todos</option>
+                    <option value="rent">Renta</option>
+                    <option value="electricity">Electricidad</option>
+                    <option value="water">Agua</option>
+                    <option value="gas">Gas</option>
+                  </select>
+                </div>
+                <button
+                  onClick={() => fetchScheduleStatus()}
+                  className="text-sm text-gray-500 hover:text-gray-700"
+                >
+                  Refrescar
+                </button>
+              </div>
+              
+              {/* Payments tables with editable amounts */}
+              {Object.entries(scheduleStatus.types)
+                .filter(([type]) => statusFilter === 'all' || type === statusFilter)
+                .map(([type, typeData]) => (
+                  <div key={type} className="mb-6">
+                    <h3 className="text-md font-semibold text-gray-900 capitalize mb-2">{type}</h3>
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full divide-y divide-gray-200">
+                        <thead className="bg-gray-50">
+                          <tr>
+                            <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Mes</th>
+                            <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Fecha Vencimiento</th>
+                            <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Monto</th>
+                            <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Estado</th>
+                            <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Acciones</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-200">
+                          {typeData.payments.map((payment, idx) => (
+                            <tr key={`${type}-${idx}`} className="hover:bg-gray-50">
+                              <td className="px-4 py-2 text-sm text-gray-900">{getServicePeriod(payment.due_date, type)}</td>
+                              <td className="px-4 py-2 text-sm text-gray-900">{formatDate(payment.due_date)}</td>
+                              <td className="px-4 py-2 text-sm text-gray-900">
+                                <input
+                                  type="number"
+                                  defaultValue={payment.amount}
+                                  onBlur={(e) => {
+                                    if (e.target.value !== String(payment.amount)) {
+                                      updatePaymentAmount(payment.id, e.target.value)
+                                    }
+                                  }}
+                                  className="w-24 px-2 py-1 text-sm border border-gray-300 rounded focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                                />
+                              </td>
+                              <td className="px-4 py-2 text-sm">
+                                <span className={`px-2 py-1 text-xs rounded-full ${
+                                  payment.status === 'paid' ? 'bg-green-100 text-green-800' :
+                                  payment.status === 'overdue' ? 'bg-red-100 text-red-800' :
+                                  'bg-yellow-100 text-yellow-800'
+                                }`}>
+                                  {payment.status}
+                                </span>
+                              </td>
+                              <td className="px-4 py-2 text-sm">
+                                <button
+                                  onClick={() => {
+                                    setActiveTab('utility')
+                                    setUtilityType(type)
+                                  }}
+                                  className="text-xs text-orange-600 hover:text-orange-800 underline"
+                                >
+                                  Reprogramar
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
+              
+              {/* Summary */}
+              <div className="mt-4 grid grid-cols-4 gap-4 text-sm">
+                {Object.entries(scheduleStatus.types)
+                  .filter(([type]) => statusFilter === 'all' || type === statusFilter)
+                  .map(([type, data]) => (
+                    <div key={type} className="p-2 bg-gray-50 rounded">
+                      <div className="font-medium capitalize">{type}</div>
+                      <div className="text-gray-500">{data.existing}/{data.expected} programados</div>
+                      {data.missing > 0 && (
+                        <div className="text-orange-600 font-medium">
+                          {data.missing} faltantes: {getMissingMonthsDisplay(data.missingMonths)}
                         </div>
                       )}
                       {data.missing > 0 && (
                         <button
                           onClick={() => {
-                            setActiveTab(type === 'rent' ? 'rent' : 'utility')
+                            setActiveTab(type === 'rent' ? 'rent' : 'utility');
                             if (type !== 'rent') {
-                              setUtilityType(type)
+                              setUtilityType(type);
                             }
                           }}
-                          className="mt-2 text-xs text-primary-600 hover:text-primary-800 underline"
+                          className="mt-2 text-xs text-blue-600 hover:text-blue-800 underline"
                         >
-                          Programar ahora
+                          Generar faltantes
                         </button>
                       )}
                     </div>
-                  </div>
-                ))}
+                  ))}
               </div>
             </div>
           )}
@@ -371,7 +454,7 @@ const PaymentScheduler = () => {
                     : 'border-transparent text-gray-500 hover:text-gray-700'
                 }`}
               >
-                Servicios Públicos
+                Servicios Publicos
               </button>
             </nav>
           </div>
@@ -383,7 +466,7 @@ const PaymentScheduler = () => {
               
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Año</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Ano</label>
                   <select
                     value={rentYear}
                     onChange={(e) => setRentYear(parseInt(e.target.value))}
@@ -395,7 +478,7 @@ const PaymentScheduler = () => {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Día de Pago</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Dia de Pago</label>
                   <select
                     value={rentPaymentDay}
                     onChange={(e) => setRentPaymentDay(parseInt(e.target.value))}
@@ -421,14 +504,14 @@ const PaymentScheduler = () => {
                   <div className="bg-gray-50 px-4 py-3 border-b">
                     <div className="flex justify-between items-center">
                       <span className="font-medium text-gray-900">
-                        Se crearán {rentPreview.will_create} pagos ({rentPreview.will_skip} omitidos)
+                        Se crearan {rentPreview.will_create} pagos ({rentPreview.will_skip} omitidos)
                       </span>
                       <button
                         onClick={scheduleRentPayments}
                         disabled={rentLoading || rentPreview.will_create === 0}
                         className="btn btn-primary"
                       >
-                        {rentLoading ? 'Programando...' : 'Confirmar Programación'}
+                        {rentLoading ? 'Programando...' : 'Confirmar Programacion'}
                       </button>
                     </div>
                   </div>
@@ -439,35 +522,16 @@ const PaymentScheduler = () => {
                           <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Mes</th>
                           <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Fecha Vencimiento</th>
                           <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Monto</th>
-                          <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Estado</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-200">
-                        {/* Combine and sort all payments by date */}
-                        {(() => {
-                          const allPayments = [...rentPreview.payments_to_create.map(p => ({ ...p, status: 'create' })), 
-                            ...rentPreview.payments_to_skip.map(p => ({ ...p, status: 'skip' }))]
-                            .sort((a, b) => new Date(a.due_date) - new Date(b.due_date))
-                          console.log('All sorted payments:', allPayments.map(p => ({ month: getMonthName(p.due_date), date: p.due_date, status: p.status })))
-                          return allPayments.map((payment, index) => (
-                          <tr key={index} className={payment.status === 'create' ? 'bg-green-50' : 'bg-gray-50'}>
-                            <td className="px-4 py-2 text-sm text-gray-900">
-                              {getMonthName(payment.due_date)}
-                            </td>
-                            <td className="px-4 py-2 text-sm text-gray-900">{formatDate(payment.due_date)}</td>
-                            <td className="px-4 py-2 text-sm font-medium text-gray-900">
-                              {payment.status === 'create' ? formatCurrency(payment.amount) : '-'}
-                            </td>
-                            <td className="px-4 py-2 text-sm">
-                              {payment.status === 'create' ? (
-                                <span className="text-green-600">Se creará</span>
-                              ) : (
-                                <span className="text-orange-600">Ya existe</span>
-                              )}
-                            </td>
+                        {rentPreview.payments_to_create.map((preview, idx) => (
+                          <tr key={idx}>
+                            <td className="px-4 py-2 text-sm text-gray-900">{preview.period}</td>
+                            <td className="px-4 py-2 text-sm text-gray-900">{formatDate(preview.due_date)}</td>
+                            <td className="px-4 py-2 text-sm text-gray-900">{formatCurrency(preview.amount)}</td>
                           </tr>
-                          ))
-                        })()}
+                        ))}
                       </tbody>
                     </table>
                   </div>
@@ -479,11 +543,11 @@ const PaymentScheduler = () => {
           {/* Utility Scheduling */}
           {activeTab === 'utility' && (
             <div className="card">
-              <h2 className="text-lg font-semibold text-gray-900 mb-4">Programar Servicios Públicos</h2>
+              <h2 className="text-lg font-semibold text-gray-900 mb-4">Programar Servicios Publicos</h2>
               
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Servicio</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Tipo de Servicio</label>
                   <select
                     value={utilityType}
                     onChange={(e) => setUtilityType(e.target.value)}
@@ -495,7 +559,7 @@ const PaymentScheduler = () => {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Año</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Ano</label>
                   <select
                     value={utilityYear}
                     onChange={(e) => setUtilityYear(parseInt(e.target.value))}
@@ -507,114 +571,49 @@ const PaymentScheduler = () => {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Día de Pago</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Dia de Pago</label>
                   <select
                     value={utilityPaymentDay}
                     onChange={(e) => setUtilityPaymentDay(parseInt(e.target.value))}
                     className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent"
                   >
-                    {Array.from({ length: 31 }, (_, i) => i + 1).map((day) => (
-                      <option key={day} value={day}>{day}</option>
+                    {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => (
+                      <option key={day} value={day}>{day} de cada mes</option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Monto Mensual (MXN) *</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Monto Mensual</label>
                   <input
                     type="number"
                     value={utilityAmount}
                     onChange={(e) => setUtilityAmount(e.target.value)}
-                    placeholder="0.00"
-                    min="0"
-                    step="0.01"
-                    required
+                    placeholder={scheduleStatus?.types[utilityType]?.payments?.[0]?.amount || ''}
                     className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent"
                   />
-                  {!utilityAmount && (
-                    <p className="text-xs text-orange-600 mt-1">⚠️ Ingresa un monto para poder previsualizar</p>
-                  )}
                 </div>
               </div>
 
-              <div className="flex justify-end mb-6">
+              <div className="flex justify-end">
                 <button
-                  onClick={previewUtilitySchedule}
-                  className="btn btn-secondary"
+                  onClick={rescheduleUtilityPayments}
+                  disabled={rescheduleLoading}
+                  className="btn btn-primary"
                 >
-                  Previsualizar
+                  {rescheduleLoading ? 'Reprogramando...' : 'Reprogramar Pagos'}
                 </button>
               </div>
-
-              {utilityPreview && (
-                <div className="border rounded-lg overflow-hidden">
-                  <div className="bg-gray-50 px-4 py-3 border-b">
-                    <div className="flex justify-between items-center">
-                      <span className="font-medium text-gray-900">
-                        Se crearán {utilityPreview.will_create} pagos ({utilityPreview.will_skip} omitidos)
-                      </span>
-                      <button
-                        onClick={scheduleUtilityPayments}
-                        disabled={utilityLoading || utilityPreview.will_create === 0}
-                        className="btn btn-primary"
-                      >
-                        {utilityLoading ? 'Programando...' : 'Confirmar Programación'}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="max-h-80 overflow-y-auto">
-                    <table className="min-w-full divide-y divide-gray-200">
-                      <thead className="bg-gray-50">
-                        <tr>
-                          <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Mes</th>
-                          <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Fecha Vencimiento</th>
-                          <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Monto</th>
-                          <th className="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase">Estado</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-200">
-                        {/* Combine and sort all utility payments by date */}
-                        {(() => {
-                          const allPayments = [...utilityPreview.payments_to_create.map(p => ({ ...p, status: 'create' })), 
-                            ...utilityPreview.payments_to_skip.map(p => ({ ...p, status: 'skip' }))]
-                            .sort((a, b) => new Date(a.due_date) - new Date(b.due_date))
-                          console.log('Utility sorted payments:', allPayments.map(p => ({ month: getMonthName(p.due_date), date: p.due_date, status: p.status })))
-                          return allPayments.map((payment, index) => (
-                          <tr key={index} className={payment.status === 'create' ? 'bg-green-50' : 'bg-gray-50'}>
-                            <td className="px-4 py-2 text-sm text-gray-900">
-                              {getMonthName(payment.due_date)}
-                            </td>
-                            <td className="px-4 py-2 text-sm text-gray-900">{formatDate(payment.due_date)}</td>
-                            <td className="px-4 py-2 text-sm font-medium text-gray-900">
-                              {payment.status === 'create' ? formatCurrency(payment.amount) : '-'}
-                            </td>
-                            <td className="px-4 py-2 text-sm">
-                              {payment.status === 'create' ? (
-                                <span className="text-green-600">Se creará</span>
-                              ) : (
-                                <span className="text-orange-600">Ya existe</span>
-                              )}
-                            </td>
-                          </tr>
-                          ))
-                        })()}
-                      </tbody>
-                    </table>
-                  </div>
+              
+              {scheduleStatus?.types[utilityType] && (
+                <div className="mt-4 text-sm text-gray-500">
+                  {scheduleStatus.types[utilityType].existing > 0 
+                    ? `${scheduleStatus.types[utilityType].existing} pagos existentes. Se preservaran los marcados como "pagados".`
+                    : 'No hay pagos existentes para este servicio'}
                 </div>
               )}
             </div>
           )}
         </>
-      )}
-
-      {!selectedContract && (
-        <div className="card text-center py-12">
-          <svg className="w-16 h-16 mx-auto text-gray-300 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-          </svg>
-          <h3 className="text-lg font-medium text-gray-900 mb-2">Selecciona un contrato</h3>
-          <p className="text-gray-500">Selecciona un contrato arriba para comenzar a programar pagos</p>
-        </div>
       )}
     </div>
   )

@@ -57,95 +57,136 @@ exports.generateCertificate = async (req, res) => {
     }
 
     // Determinar el rango de fechas para el mes
-    // El certificado muestra los pagos hasta la fecha de corte (fin del mes seleccionado)
-    // Se incluyen: pending, overdue (cualquier fecha hasta la fecha de corte)
-    // Se excluyen: approved, paid, y pagos con due_date después de la fecha de corte
+    // El certificado muestra:
+    // - Servicios públicos (Luz, Agua, Gas, Otros): TODA la deuda acumulada (pendiente/vencido), sin límite de fecha
+    // - Renta: Solo la deuda del mes actual (pendiente/vencido)
     
-    // Fecha de corte: último día del mes seleccionado
-    const cutoffDate = new Date(parseInt(year), parseInt(month), 0); // Último día del mes
+    // Fecha de corte: último día del mes seleccionado (para renta)
+    const cutoffDate = new Date(parseInt(year), parseInt(month), 0);
     const cutoffDateStr = cutoffDate.toISOString().split('T')[0];
     
     logger.info(`Fecha de corte para certificado: ${cutoffDateStr}`);
 
-    // Obtener todos los pagos del contrato hasta la fecha de corte
-    // INCLUYE: pending, overdue (cualquier fecha hasta cutoff)
-    // EXCLUYE: approved, paid, y pagos con due_date después de cutoff
+    // ==================== SEPARAR RENTA vs SERVICIOS ====================
+    // 
+    // REGLA 1 - RENTA: Meses anteriores + mes de generación (enero+febrero para cert de feb)
+    //            Solo estados: pending, overdue
+    //
+    // REGLA 2 - SERVICIOS: Solo meses ANTERIORES al mes de generación (enero para cert de feb)
+    //            Estados: pending, overdue, paid
+    //
+
+    // Obtener todos los pagos del contrato
     const allPayments = await Payment.findAll({
-      where: {
-        contract_id: contractId,
-        due_date: {
-          [Op.lte]: cutoffDateStr  // Menor o igual a la fecha de corte
-        },
-        status: {
-          [Op.notIn]: ['approved', 'paid']  // Excluir approved y paid
-        }
-      },
+      where: { contract_id: contractId },
       order: [['due_date', 'ASC']]
     });
 
-    logger.info(`Pagos hasta la fecha de corte: ${allPayments.length}`);
+    const parsedYear = parseInt(year);
+    const parsedMonth = parseInt(month);
 
-    // Filtrar pagos para mostrarlos en el certificado: solo los del mes seleccionado
-    // Esto es para la presentación visual en la tabla
-    const filteredPayments = allPayments.filter(payment => {
-      const dueDate = new Date(payment.due_date);
-      const dueMonth = dueDate.getMonth() + 1; // 1-12
+    // --- FILTRO RENTA: meses hasta el mes de generación, estados pending/overdue ---
+    const rentPayments = allPayments.filter(p => {
+      if (p.type !== 'rent') return false;
+      if (!['pending', 'overdue'].includes(p.status)) return false;
+      
+      const dueDate = new Date(p.due_date);
+      const dueMonth = dueDate.getMonth() + 1;
       const dueYear = dueDate.getFullYear();
-
-      // Solo mostrar pagos del mes seleccionado
-      return dueYear === parseInt(year) && dueMonth === parseInt(month);
+      
+      // Incluir si es del año del certificado Y el mes es <= al mes del certificado
+      // O si es de años anteriores
+      return (dueYear === parsedYear && dueMonth <= parsedMonth) || dueYear < parsedYear;
     });
 
-    // Log para debug
-    logger.info(`Pagos encontrados para ${year}-${month}:`, {
-      totalUnapprovedUntilCutoff: allPayments.length,
-      filteredForDisplay: filteredPayments.length,
-      payments: allPayments.map(p => ({
-        type: p.type,
-        amount: p.amount,
-        status: p.status,
-        due_date: p.due_date
-      }))
+    // --- FILTRO SERVICIOS: meses anteriores al mes de generación, estados pending/overdue/paid ---
+    const servicesPayments = allPayments.filter(p => {
+      if (!['electricity', 'water', 'gas', 'maintenance', 'deposit'].includes(p.type)) return false;
+      if (!['pending', 'overdue', 'paid'].includes(p.status)) return false;
+      
+      const dueDate = new Date(p.due_date);
+      const dueMonth = dueDate.getMonth() + 1;
+      const dueYear = dueDate.getFullYear();
+      
+      // Incluir SIEMPRE que sea un mes anterior al mes del certificado
+      // OJO: Esto incluye meses de años anteriores también
+      return dueYear < parsedYear || (dueYear === parsedYear && dueMonth < parsedMonth);
     });
 
-    // Calcular totales usando TODOS los pagos hasta la fecha de corte
+    logger.info(`=== DEBUG: SEPARACIÓN RENTA vs SERVICIOS ===`);
+    logger.info(`Certificado: ${getMonthName(month)} ${year}`);
+    logger.info(`Renta (pendiente/vencido, hasta ${getMonthName(month)}): ${rentPayments.length} pagos`);
+    logger.info(`Servicios (pagado/pendiente/vencido, ANTES de ${getMonthName(month)}): ${servicesPayments.length} pagos`);
+
+    // Mostrar detalle
+    logger.info(`Detalle renta:`);
+    rentPayments.forEach(p => {
+      logger.info(`  - Rent: ${p.amount} | ${p.status} | ${p.due_date}`);
+    });
+
+    logger.info(`Detalle servicios:`);
+    servicesPayments.forEach(p => {
+      logger.info(`  - ${p.type}: ${p.amount} | ${p.status} | ${p.due_date}`);
+    });
+
+    // ==================== CALCULAR DEUDAS ====================
     const paymentSummary = {
-      rent: { pending: 0, paid: 0, status: 'N/A' },
-      electricity: { pending: 0, paid: 0, status: 'N/A' },
-      water: { pending: 0, paid: 0, status: 'N/A' },
-      gas: { pending: 0, paid: 0, status: 'N/A' },
-      other: { pending: 0, paid: 0, status: 'N/A' }
+      rent: { deuda: 0, status: 'N/A' },
+      electricity: { deuda: 0, status: 'N/A' },
+      water: { deuda: 0, status: 'N/A' },
+      gas: { deuda: 0, status: 'N/A' },
+      other: { deuda: 0, status: 'N/A' }
     };
 
-    let totalPaid = 0;
-    let totalPending = 0;
+    let totalDeuda = 0;
 
-    // Usar allPayments para el cálculo total (todos los no aprobados hasta cutoff)
-    allPayments.forEach(payment => {
-      const type = payment.type === 'maintenance' || payment.type === 'deposit' ? 'other' : payment.type;
-      const amount = parseFloat(payment.amount);
+    // --- CALCULAR RENTA ---
+    // El estado de renta es: si hay alguno overdue = 'overdue', si solo pending = 'pending'
+    const hasOverdueRent = rentPayments.some(p => p.status === 'overdue');
+    const hasPendingRent = rentPayments.some(p => p.status === 'pending');
+    
+    rentPayments.forEach(payment => {
+      paymentSummary.rent.deuda += parseFloat(payment.amount);
+      totalDeuda += parseFloat(payment.amount);
+    });
+    
+    if (hasOverdueRent) {
+      paymentSummary.rent.status = 'overdue';
+    } else if (hasPendingRent) {
+      paymentSummary.rent.status = 'pending';
+    }
 
-      // Los estados 'approved' y 'paid' ya están excluidos de allPayments
-      // Todos los pagos en allPayments son pending, overdue, o similar
-      paymentSummary[type].pending += amount;
-      totalPending += amount;
-
-      // Determinar el estado para mostrar
-      if (paymentSummary[type].status === 'N/A') {
-        paymentSummary[type].status = payment.status === 'overdue' ? 'overdue' : 'pending';
+    // --- CALCULAR SERVICIOS ---
+    // El estado de servicios se determina por el ÚLTIMO pago (más reciente) de cada tipo
+    const serviceTypes = ['electricity', 'water', 'gas'];
+    
+    serviceTypes.forEach(type => {
+      const typePayments = servicesPayments.filter(p => p.type === type);
+      
+      typePayments.forEach(payment => {
+        paymentSummary[type].deuda += parseFloat(payment.amount);
+        totalDeuda += parseFloat(payment.amount);
+      });
+      
+      // Determinar estado: overdue > pending > paid
+      if (typePayments.some(p => p.status === 'overdue')) {
+        paymentSummary[type].status = 'overdue';
+      } else if (typePayments.some(p => p.status === 'pending')) {
+        paymentSummary[type].status = 'pending';
+      } else if (typePayments.some(p => p.status === 'paid')) {
+        paymentSummary[type].status = 'paid';
       }
     });
 
-    // Log del resumen
-    logger.info(`Resumen de pagos:`, {
-      paymentSummary,
-      totalPaid,
-      totalPending
-    });
-
     // Determinar si está a paz y salvo
-    // Un cliente está a paz y salvo si NO tiene ningún pago pendiente/vencido hasta la fecha de corte
-    const isPazYSalvo = allPayments.length === 0;
+    const isPazYSalvo = totalDeuda === 0;
+
+    // Log del resumen
+    logger.info(`Resumen final:`, {
+      paymentSummary,
+      totalDeuda,
+      isPazYSalvo
+    });
 
     // Crear el PDF
     const doc = new PDFDocument({
@@ -268,8 +309,8 @@ exports.generateCertificate = async (req, res) => {
 
     // Crear tabla de pagos
     const tableTop = doc.y;
-    const colWidths = [180, 100, 100, 100];
-    const colPositions = [50, 230, 330, 430];
+    const colWidths = [180, 100, 160];
+    const colPositions = [50, 230, 330];
 
     // Encabezados de tabla
     doc.fillColor('#ffffff')
@@ -281,13 +322,12 @@ exports.generateCertificate = async (req, res) => {
        .font('Helvetica-Bold')
        .text('Concepto', colPositions[0] + 5, tableTop + 8, { width: colWidths[0] - 10 })
        .text('Estado', colPositions[1] + 5, tableTop + 8, { width: colWidths[1] - 10 })
-       .text('Pagado', colPositions[2] + 5, tableTop + 8, { width: colWidths[2] - 10 })
-       .text('Pendiente', colPositions[3] + 5, tableTop + 8, { width: colWidths[3] - 10 });
+       .text('Deuda', colPositions[2] + 5, tableTop + 8, { width: colWidths[2] - 10 });
 
     let currentY = tableTop + 25;
 
     // Función para agregar fila
-    const addRow = (concept, status, paid, pending, isTotal = false) => {
+    const addRow = (concept, status, deuda, isTotal = false) => {
       const bgColor = isTotal ? '#f1f5f9' : (currentY % 2 === 0 ? '#ffffff' : '#f8fafc');
       
       doc.fillColor(bgColor)
@@ -306,20 +346,17 @@ exports.generateCertificate = async (req, res) => {
          .text(getStatusText(status), colPositions[1] + 5, currentY + 8, { width: colWidths[1] - 10 });
 
       doc.fillColor(textColor)
-         .text(`$${paid.toFixed(2)}`, colPositions[2] + 5, currentY + 8, { width: colWidths[2] - 10 });
-
-      doc.fillColor(textColor)
-         .text(`$${pending.toFixed(2)}`, colPositions[3] + 5, currentY + 8, { width: colWidths[3] - 10 });
+         .text(`${deuda.toFixed(2)}`, colPositions[2] + 5, currentY + 8, { width: colWidths[2] - 10 });
 
       currentY += 25;
     };
 
-    // Agregar filas de conceptos
-    addRow('Renta', paymentSummary.rent.status, paymentSummary.rent.paid, paymentSummary.rent.pending);
-    addRow('Luz (Electricidad)', paymentSummary.electricity.status, paymentSummary.electricity.paid, paymentSummary.electricity.pending);
-    addRow('Agua', paymentSummary.water.status, paymentSummary.water.paid, paymentSummary.water.pending);
-    addRow('Gas', paymentSummary.gas.status, paymentSummary.gas.paid, paymentSummary.gas.pending);
-    addRow('Otros servicios', paymentSummary.other.status, paymentSummary.other.paid, paymentSummary.other.pending);
+    // Agregar filas de conceptos usando paymentSummary
+    addRow('Renta', paymentSummary.rent.status, paymentSummary.rent.deuda);
+    addRow('Luz (Electricidad)', paymentSummary.electricity.status, paymentSummary.electricity.deuda);
+    addRow('Agua', paymentSummary.water.status, paymentSummary.water.deuda);
+    addRow('Gas', paymentSummary.gas.status, paymentSummary.gas.deuda);
+    addRow('Otros servicios', paymentSummary.other.status, paymentSummary.other.deuda);
 
     // Línea separadora antes del total
     doc.strokeColor('#cbd5e1')
@@ -331,7 +368,7 @@ exports.generateCertificate = async (req, res) => {
     currentY += 5;
 
     // Fila de totales
-    addRow('TOTAL', isPazYSalvo ? 'paid' : 'pending', totalPaid, totalPending, true);
+    addRow('TOTAL', isPazYSalvo ? 'paid' : 'pending', totalDeuda, true);
 
     doc.moveDown(3);
 
@@ -347,7 +384,7 @@ exports.generateCertificate = async (req, res) => {
       doc.fillColor('#ef4444')
          .fontSize(11)
          .font('Helvetica-Bold')
-         .text(`⚠ Saldo pendiente total: $${totalPending.toFixed(2)}`, {
+         .text(`⚠ Saldo pendiente total: $${totalDeuda.toFixed(2)}`, {
            align: 'center'
          });
     }

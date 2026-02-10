@@ -18,9 +18,9 @@ module.exports = (sequelize, DataTypes) => {
       comment: 'Type of entity (payment, contract, property, user)'
     },
     entity_id: {
-      type: DataTypes.UUID,
+      type: DataTypes.TEXT,
       allowNull: false,
-      comment: 'ID of the entity'
+      comment: 'ID(s) of the entity, stored as comma-separated UUIDs'
     },
     action: {
       type: DataTypes.STRING(50),
