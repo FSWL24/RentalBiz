@@ -55,4 +55,10 @@ router.post('/schedule/preview',
   paymentSchedulerController.previewSchedule
 );
 
+// Reprogramar pagos de servicios públicos (eliminar existentes y crear nuevos)
+router.post('/schedule/reschedule', 
+  authorize('landlord'), 
+  paymentSchedulerController.rescheduleUtilityPayments
+);
+
 module.exports = router;

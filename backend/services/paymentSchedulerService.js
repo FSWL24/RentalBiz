@@ -47,39 +47,54 @@ class PaymentSchedulerService {
   }
   
   /**
-   * Generate utility payment dates with custom payment day
+   * Generate utility payment dates with mes vencido billing (due date is last day of previous month)
+   * Also generates service period which is 1 month ahead of due date for display purposes
+   * For example: February payment → due date: January 31, period: February
    * @param {number} year - Target year
-   * @param {number} paymentDay - Day of month for utility payment
-   * @returns {Array} Array of payment date strings for all 12 months
+   * @param {number} paymentDay - Day of month for utility payment (not used for due date, kept for compatibility)
+   * @returns {Array} Array of objects with due_date and service_period
    */
   generateUtilityPaymentDates(year, paymentDay) {
     const dates = [];
     logger.info(`generateUtilityPaymentDates called: year=${year}, paymentDay=${paymentDay}`);
     
     for (let month = 0; month < 12; month++) {
-      // Handle months with fewer days (e.g., February)
-      const maxDay = new Date(year, month + 1, 0).getDate();
-      const day = Math.min(paymentDay, maxDay);
-      const paymentDate = new Date(year, month, day);
+      // For mes vencido: due date is the last day of the previous month
+      // month 0 = January payment → due date = December 31 of previous year
+      // month 1 = February payment → due date = January 31
+      const previousMonth = month === 0 ? 11 : month - 1;
+      const previousYear = month === 0 ? year - 1 : year;
       
-      const dateStr = paymentDate.toISOString().split('T')[0];
-      logger.debug(`Month ${month + 1}: paymentDate=${dateStr}`);
-      dates.push(dateStr);
+      // Get the last day of the previous month
+      const lastDayOfPreviousMonth = new Date(previousYear, previousMonth + 1, 0);
+      const dueDate = lastDayOfPreviousMonth.toISOString().split('T')[0];
+      
+      // Service period is the current month (1 month ahead of due date for display)
+      // January 31 due date → period is February
+      const servicePeriodDate = new Date(year, month, 1);
+      const servicePeriod = servicePeriodDate.toISOString().split('T')[0].substring(0, 7); // YYYY-MM
+      
+      logger.debug(`Month ${month + 1}: dueDate=${dueDate}, servicePeriod=${servicePeriod}`);
+      dates.push({
+        due_date: dueDate,
+        service_period: servicePeriod
+      });
     }
     
-    logger.info(`Generated ${dates.length} dates for ${year}:`, dates);
+    logger.info(`Generated ${dates.length} dates for ${year} with mes vencido billing:`, dates);
     return dates;
   }
   
   /**
-   * Get existing payment months for a contract and type
+   * Get existing payment months for a contract and type, including December of previous year
    * @param {string} contractId - Contract UUID
    * @param {string} type - Payment type
    * @param {number} year - Target year
    * @returns {Set} Set of month strings (YYYY-MM format)
    */
   async getExistingPaymentMonths(contractId, type, year) {
-    const startOfYear = new Date(year, 0, 1);
+    // Include December of previous year for mes vencido billing
+    const startOfPeriod = new Date(year - 1, 11, 1); // December 1 of previous year
     const endOfYear = new Date(year, 11, 31, 23, 59, 59);
     
     const payments = await Payment.findAll({
@@ -87,7 +102,7 @@ class PaymentSchedulerService {
         contract_id: contractId,
         type: type,
         due_date: {
-          [Op.between]: [startOfYear, endOfYear]
+          [Op.between]: [startOfPeriod, endOfYear]
         }
       },
       attributes: ['due_date']
@@ -101,6 +116,32 @@ class PaymentSchedulerService {
     });
     
     return existingMonths;
+  }
+  
+  /**
+   * Get existing payments for a contract, type, and year including December of previous year
+   * @param {string} contractId - Contract UUID
+   * @param {string} type - Payment type
+   * @param {number} year - Target year
+   * @returns {Array} Array of payments
+   */
+  async getExistingPaymentsWithPreviousDecember(contractId, type, year) {
+    // Include December of previous year for mes vencido billing
+    const startOfPeriod = new Date(year - 1, 11, 1); // December 1 of previous year
+    const endOfYear = new Date(year, 11, 31, 23, 59, 59);
+    
+    const payments = await Payment.findAll({
+      where: {
+        contract_id: contractId,
+        type: type,
+        due_date: {
+          [Op.between]: [startOfPeriod, endOfYear]
+        }
+      },
+      order: [['due_date', 'ASC']]
+    });
+    
+    return payments;
   }
   
   /**
@@ -219,6 +260,7 @@ class PaymentSchedulerService {
   
   /**
    * Schedule utility payments for a contract
+   * Includes December of previous year for mes vencido billing
    * @param {string} contractId - Contract UUID
    * @param {string} utilityType - Utility type (electricity, water, gas)
    * @param {number} paymentDay - Day of month for payment
@@ -240,22 +282,25 @@ class PaymentSchedulerService {
       throw new Error('Solo se pueden programar pagos para contratos activos');
     }
     
+    // For mes vencido utilities, we need to include December of previous year
     const existingMonths = await this.getExistingPaymentMonths(contractId, utilityType, year);
-    const candidateDates = this.generateUtilityPaymentDates(year, paymentDay);
-    const missingDates = this.calculateMissingPaymentDates(candidateDates, existingMonths);
+    
+    // Generate 13 dates: December of previous year + 12 months of current year
+    const candidateDates = this.generateUtilityPaymentDatesWithPreviousDecember(year, paymentDay);
+    const missingDates = this.calculateMissingPaymentDates(candidateDates.map(d => d.due_date), existingMonths);
     
     const createdPayments = [];
     const skippedDates = [];
     
-    // Get existing payments for skipped dates
-    const startOfYear = new Date(year, 0, 1);
+    // Get existing payments including December of previous year
+    const startOfPeriod = new Date(year - 1, 11, 1);
     const endOfYear = new Date(year, 11, 31, 23, 59, 59);
     const existingPayments = await Payment.findAll({
       where: {
         contract_id: contractId,
         type: utilityType,
         due_date: {
-          [Op.between]: [startOfYear, endOfYear]
+          [Op.between]: [startOfPeriod, endOfYear]
         }
       }
     });
@@ -264,21 +309,21 @@ class PaymentSchedulerService {
       new Date(p.due_date).toISOString().split('T')[0]
     ));
     
-    candidateDates.forEach(date => {
-      if (existingDates.has(date)) {
-        skippedDates.push(date);
+    candidateDates.forEach(dateInfo => {
+      if (existingDates.has(dateInfo.due_date)) {
+        skippedDates.push(dateInfo);
       }
     });
     
     // Create payments for missing dates
-    for (const dueDate of missingDates) {
+    for (const dateInfo of missingDates) {
       const payment = await Payment.create({
         contract_id: contractId,
         user_id: contract.tenant_id,
         type: utilityType,
         amount: amount,
         currency: 'MXN',
-        due_date: dueDate,
+        due_date: dateInfo.due_date,
         status: 'pending',
         is_automatic: true,
         notes: `Pago de ${utilityType} programado automáticamente para ${year}`
@@ -314,8 +359,47 @@ class PaymentSchedulerService {
       skipped: skippedDates.length,
       total: candidateDates.length,
       payments: createdPayments,
-      skippedDates: skippedDates
+      skippedDates: skippedDates.map(d => d.due_date)
     };
+  }
+  
+  /**
+   * Generate utility payment dates including December of previous year
+   * For mes vencido billing: service period is 1 month after due date
+   * @param {number} year - Target year
+   * @param {number} paymentDay - Day of month for payment (not used, kept for compatibility)
+   * @returns {Array} Array of objects with due_date and service_period
+   */
+  generateUtilityPaymentDatesWithPreviousDecember(year, paymentDay) {
+    const dates = [];
+    logger.info(`generateUtilityPaymentDatesWithPreviousDecember: year=${year}, paymentDay=${paymentDay}`);
+    
+    // Generate 13 months: December of previous year through November of current year
+    // Mes vencido: due date is the LAST DAY of the PREVIOUS month
+    for (let month = 0; month < 13; month++) {
+      // Calculate the actual month (0 = December of previous year, 11 = November of current year)
+      const actualMonth = month === 0 ? 11 : month - 1;
+      const actualYear = month === 0 ? year - 1 : year;
+      
+      // Due date is the LAST DAY of the previous month (mes vencido)
+      const lastDayOfMonth = new Date(actualYear, actualMonth + 1, 0);
+      const dueDate = lastDayOfMonth.toISOString().split('T')[0];
+      
+      // Service period is the NEXT month after the due date month
+      // Period: the month being paid
+      const periodYear = actualMonth === 11 ? year : actualYear;
+      const periodMonth = actualMonth === 0 ? 12 : actualMonth + 1;
+      const servicePeriod = `${periodYear}-${String(periodMonth).padStart(2, '0')}`;
+      
+      logger.debug(`Month ${month + 1}: dueDate=${dueDate}, servicePeriod=${servicePeriod}`);
+      dates.push({
+        due_date: dueDate,
+        service_period: servicePeriod
+      });
+    }
+    
+    logger.info(`Generated ${dates.length} dates:`, dates);
+    return dates;
   }
   
   /**
@@ -341,7 +425,8 @@ class PaymentSchedulerService {
       types: {}
     };
     
-    const startOfYear = new Date(year, 0, 1);
+    // Include December of previous year for mes vencido utilities
+    const startOfPeriod = new Date(year - 1, 11, 1); // December 1 of previous year
     const endOfYear = new Date(year, 11, 31, 23, 59, 59);
     
     for (const type of paymentTypes) {
@@ -349,22 +434,35 @@ class PaymentSchedulerService {
       
       // Calculate expected months based on type
       let expectedMonths;
+      let expectedMonthKeys;
       if (type === 'rent') {
         // For rent, start from contract start date
         const rentDates = this.generateRentPaymentDates(contract.start_date, year, contract.payment_day);
         expectedMonths = rentDates.length;
+        expectedMonthKeys = new Set(rentDates.map(d => {
+          const date = new Date(d);
+          return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+        }));
       } else {
-        // For utilities, all 12 months
-        expectedMonths = 12;
+        // For utilities, include December of previous year (13 months total for mes vencido)
+        expectedMonths = 13;
+        // Generate expected month keys: December of previous year through November of current year
+        expectedMonthKeys = new Set();
+        for (let month = 0; month < 13; month++) {
+          const actualMonth = month === 0 ? 11 : month - 1;
+          const actualYear = month === 0 ? year - 1 : year;
+          const monthKey = `${actualYear}-${String(actualMonth + 1).padStart(2, '0')}`;
+          expectedMonthKeys.add(monthKey);
+        }
       }
       
-      // Get existing payments
+      // Get existing payments including December of previous year
       const payments = await Payment.findAll({
         where: {
           contract_id: contractId,
           type: type,
           due_date: {
-            [Op.between]: [startOfYear, endOfYear]
+            [Op.between]: [startOfPeriod, endOfYear]
           }
         },
         order: [['due_date', 'ASC']]
@@ -381,10 +479,7 @@ class PaymentSchedulerService {
           status: p.status,
           is_automatic: p.is_automatic
         })),
-        missingMonths: Array.from({ length: 12 }, (_, i) => {
-          const monthYear = `${year}-${String(i + 1).padStart(2, '0')}`;
-          return existingMonths.has(monthYear) ? null : monthYear;
-        }).filter(Boolean)
+        missingMonths: Array.from(expectedMonthKeys).filter(monthKey => !existingMonths.has(monthKey))
       };
     }
     
